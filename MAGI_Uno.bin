@@ -1,0 +1,60 @@
+// MAGI: diode-free equivalent-time C4D demonstration, Uno R3 (ATmega328P)
+#include <avr/io.h>
+#include <math.h>
+const uint16_t TOP = 159; // 100 kHz, 16 MHz clock
+const uint8_t PHASES = 16, SAMPLES = 16;
+float baseline = 0; bool event = false; uint8_t count = 0;
+// Timer1 PWM on D9; ADC triggered by Timer1 compare B.
+void setupHardware() {
+  pinMode(9, OUTPUT); pinMode(A0, INPUT);
+  TCCR1A=0; TCCR1B=0; TCNT1=0;
+  ICR1=TOP; OCR1A=80; OCR1B=1;
+  ADMUX=_BV(REFS0); DIDR0|=_BV(ADC0D);
+  ADCSRB=0;
+  ADCSRA=_BV(ADEN)|7; // 125 kHz ADC clock
+  ADCSRA|=_BV(ADSC); while(ADCSRA&_BV(ADSC)){}
+  ADCSRB=5; // Timer1 compare B
+  TCCR1A=_BV(COM1A1)|_BV(WGM11);
+  TCCR1B=_BV(WGM13)|_BV(WGM12)|_BV(CS10);
+}
+// Clear trigger flag before each conversion; discard first sample after phase change.
+float phaseRead(uint16_t phase) {
+  OCR1B=phase; delayMicroseconds(40);
+  uint32_t sum=0;
+  ADCSRA=_BV(ADEN)|_BV(ADATE)|7|_BV(ADIF);
+  for(uint8_t i=0;i<=SAMPLES;i++) {
+    ADCSRA|=_BV(ADIF); TIFR1=_BV(OCF1B);
+    unsigned long start=micros();
+    while(!(ADCSRA&_BV(ADIF))) {
+      if(micros()-start>3000) { ADCSRA=0; return NAN; }
+    }
+    uint16_t v=ADC; if(i) sum+=v;
+  }
+  ADCSRA=_BV(ADEN)|7;
+  return sum/(float)SAMPLES;
+}
+// Sweep phases to estimate peak-to-peak voltage, not true conductivity.
+float measure() {
+  float lo=1024, hi=0;
+  for(uint8_t i=0;i<PHASES;i++) {
+    float v=phaseRead(1+i*10); if(isnan(v)) return NAN;
+    if(v<lo) lo=v; if(v>hi) hi=v;
+  }
+  if(lo<5 || hi>1018) return NAN; // reject near-rail samples
+  return (hi-lo)*5.0/1024.0;
+}
+void calibrate() {
+  float sum=0; uint8_t n=0;
+  for(uint8_t i=0;i<20;i++) {float v=measure(); if(!isnan(v)){sum+=v;n++;}}
+  baseline=n>=15?sum/n:0; event=false; count=0;
+}
+void setup(){Serial.begin(115200);pinMode(LED_BUILTIN,OUTPUT);setupHardware();delay(500);calibrate();Serial.println("time_ms,signal_v,baseline_v,change_pct,event,valid");}
+void loop(){
+  if(Serial.available() && Serial.read()=='c') calibrate();
+  float v=measure(); bool valid=!isnan(v)&&baseline>=0.015;
+  float change=valid?100*(v-baseline)/baseline:0;
+  if(valid){if(!event){if(fabs(change)>=5){if(++count>=3){event=true;count=0;}}else count=0;}else if(fabs(change)<=3)event=false;}else count=0;
+  digitalWrite(LED_BUILTIN,valid&&event);
+  Serial.print(millis());Serial.print(',');Serial.print(v,6);Serial.print(',');Serial.print(baseline,6);Serial.print(',');Serial.print(change,3);Serial.print(',');Serial.print(event?1:0);Serial.print(',');Serial.println(valid?1:0);
+  delay(100);
+}
